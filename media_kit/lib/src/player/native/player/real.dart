@@ -72,8 +72,11 @@ class NativePlayer extends PlatformPlayer {
     throwIfDisposed();
 
     _isDisposing = true;
+    final stopFuture = stop(synchronized: false);
+    var stopped = false;
     try {
-      await stop(synchronized: false).timeout(const Duration(seconds: 2));
+      await stopFuture.timeout(const Duration(seconds: 2));
+      stopped = true;
     } catch (e, s) {
       Zone.current.handleUncaughtError(e, s);
     }
@@ -81,6 +84,34 @@ class NativePlayer extends PlatformPlayer {
     disposed = true;
 
     await super.dispose();
+
+    if (stopped) {
+      _scheduleDispose();
+      return;
+    }
+
+    // `stop` did not complete within the timeout. The mpv core may still be
+    // tearing down a decoder, or waiting for an `on_load` / `on_unload` hook.
+    // Calling `mpv_terminate_destroy` now would block this (UI) isolate until
+    // the core thread exits, freezing the whole app. Keep the wakeup callback
+    // and the event loop alive so pending events can drain, and only finish
+    // disposal if `stop` eventually completes. If it never does, leaking this
+    // player is preferable to freezing the app.
+    unawaited(
+      stopFuture.then(
+        (_) => _scheduleDispose(),
+        onError: (_, _) {},
+      ),
+    );
+  }
+
+  bool _disposeScheduled = false;
+
+  void _scheduleDispose() {
+    if (_disposeScheduled) {
+      return;
+    }
+    _disposeScheduled = true;
 
     Initializer.dispose(ctx);
 
